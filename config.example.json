@@ -1,0 +1,26 @@
+{
+  "distillMePath": "/path/to/distill-me",
+  "anthropic": {
+    "apiKey": "sk-your-anthropic-key",
+    "baseUrl": "https://api.anthropic.com",
+    "model": "claude-sonnet-4-20250514"
+  },
+  "dashscope": {
+    "apiKey": "sk-your-dashscope-key",
+    "ttsModel": "cosyvoice-v3-flash",
+    "voiceId": "longanyang"
+  },
+  "persona": {
+    "slug": "YourTeacher",
+    "userId": "student"
+  },
+  "voice": {
+    "rate": 1.0,
+    "pitch": 1.0,
+    "volume": 50,
+    "delay": 0
+  },
+  "subtitle": {
+    "fontSize": 28
+  }
+}
