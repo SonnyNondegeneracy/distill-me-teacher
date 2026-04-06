@@ -5,6 +5,10 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 5174,
+    allowedHosts: ['.trycloudflare.com'],
+    hmr: {
+      path: '/__hmr',
+    },
     proxy: {
       '/api': 'http://localhost:3002',
       '/ws': {

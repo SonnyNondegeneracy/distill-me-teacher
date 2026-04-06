@@ -38,6 +38,13 @@ const DEFAULTS = {
     chunkSize: 8000,
     topK: 12,
   },
+  imageGen: {
+    apiKey: '',
+    baseUrl: 'https://dashscope.aliyuncs.com',
+    model: 'wanx-v1',
+    size: '1024*1024',
+    stylePrefix: '物理教科书风格的黑白线条示意图，简洁清晰，适合教学，白色背景，无多余装饰。',
+  },
 };
 
 let _settings = null;
@@ -92,5 +99,6 @@ export function getSafeSettings() {
   const mask = (v) => v ? `***${v.slice(-4)}` : '';
   s.anthropic = { ...s.anthropic, apiKey: mask(s.anthropic.apiKey) };
   s.dashscope = { ...s.dashscope, apiKey: mask(s.dashscope.apiKey) };
+  s.imageGen = { ...s.imageGen, apiKey: mask(s.imageGen?.apiKey) };
   return s;
 }

@@ -39,74 +39,77 @@ async function synthesize(text, options = {}) {
   const volume = options.volume ?? settings.voice?.volume ?? 50;
 
   return new Promise((resolve, reject) => {
+    const taskId = randomUUID();
+    const chunks = [];
+
     const ws = new WebSocket(
       'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
       { headers: { Authorization: `Bearer ${apiKey}` } }
     );
 
-    const chunks = [];
-    let resolved = false;
+    const timeout = setTimeout(() => {
+      ws.close();
+      reject(new Error('TTS timeout'));
+    }, 30000);
 
     ws.on('open', () => {
+      // Step 1: run-task (empty input, duplex streaming)
       ws.send(JSON.stringify({
-        header: { action: 'run-task', task_id: randomUUID(), streaming: 'duplex' },
+        header: { action: 'run-task', task_id: taskId, streaming: 'duplex' },
         payload: {
-          model,
           task_group: 'audio',
           task: 'tts',
           function: 'SpeechSynthesizer',
-          input: { text },
+          model,
           parameters: {
+            text_type: 'PlainText',
             voice: voiceId,
             format: 'mp3',
+            sample_rate: 22050,
+            volume,
             rate,
             pitch,
-            volume,
           },
+          input: {},
         },
       }));
     });
 
-    ws.on('message', (data) => {
-      if (Buffer.isBuffer(data)) {
-        chunks.push(data);
-      } else {
-        try {
-          const msg = JSON.parse(data.toString());
-          if (msg.header?.code && msg.header.code !== 0) {
-            if (!resolved) {
-              resolved = true;
-              reject(new Error(msg.header.message || `TTS error ${msg.header.code}`));
-              ws.close();
-            }
-          }
-          if (msg.header?.event === 'task-finished') {
-            if (!resolved) {
-              resolved = true;
-              resolve(Buffer.concat(chunks));
-              ws.close();
-            }
-          }
-        } catch {}
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        chunks.push(Buffer.from(data));
+        return;
+      }
+
+      const msg = JSON.parse(data.toString());
+      const event = msg.header?.event;
+
+      if (event === 'task-started') {
+        // Step 2: send text
+        ws.send(JSON.stringify({
+          header: { action: 'continue-task', task_id: taskId, streaming: 'duplex' },
+          payload: { input: { text } },
+        }));
+        // Step 3: finish
+        ws.send(JSON.stringify({
+          header: { action: 'finish-task', task_id: taskId, streaming: 'duplex' },
+          payload: { input: {} },
+        }));
+      } else if (event === 'task-finished') {
+        clearTimeout(timeout);
+        ws.close();
+        resolve(Buffer.concat(chunks));
+      } else if (event === 'task-failed') {
+        clearTimeout(timeout);
+        ws.close();
+        reject(new Error(msg.header?.error_message || 'TTS synthesis failed'));
       }
     });
 
     ws.on('error', (err) => {
-      if (!resolved) { resolved = true; reject(err); }
+      clearTimeout(timeout);
+      reject(err);
     });
-
-    ws.on('close', () => {
-      if (!resolved) { resolved = true; resolve(Buffer.concat(chunks)); }
-    });
-
-    // Timeout
-    setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        reject(new Error('TTS timeout'));
-        ws.close();
-      }
-    }, 30000);
   });
 }
 
@@ -116,29 +119,30 @@ async function cloneVoice(filePath, name) {
   const apiKey = settings.dashscope?.apiKey;
   if (!apiKey) throw new Error('No DashScope API key');
 
-  // Convert to 16kHz mono wav
-  const wavPath = join(tmpdir(), `clone-${randomUUID()}.wav`);
-  await execFileAsync('ffmpeg', ['-y', '-i', filePath, '-ar', '16000', '-ac', '1', '-f', 'wav', wavPath]);
+  // Extract first 10 seconds, convert to small mp3 for upload
+  const wavPath = join(tmpdir(), `clone-${randomUUID()}.mp3`);
+  await execFileAsync('ffmpeg', ['-y', '-i', filePath, '-t', '10', '-ar', '16000', '-ac', '1', '-b:a', '48k', wavPath]);
 
   // Upload to tmpfiles.org
   const wavData = await readFile(wavPath);
-  const formData = new FormData();
-  const blob = new Blob([wavData], { type: 'audio/wav' });
-  const file = new File([blob], 'voice.wav', { type: 'audio/wav' });
-  formData.append('file', file);
-  const uploadResp = await fetch('https://tmpfiles.org/api/v1/upload', { method: 'POST', body: formData });
+  const uploadForm = new FormData();
+  uploadForm.append('file', new Blob([wavData], { type: 'audio/mpeg' }), 'voice.mp3');
+  const uploadResp = await fetch('https://tmpfiles.org/api/v1/upload', { method: 'POST', body: uploadForm });
   const uploadJson = await uploadResp.json();
-  if (!uploadJson.data?.url) throw new Error('Upload failed');
+  if (!uploadJson.data?.url) throw new Error('Upload failed: ' + JSON.stringify(uploadJson));
   const publicUrl = uploadJson.data.url.replace('tmpfiles.org/', 'tmpfiles.org/dl/').replace('http://', 'https://');
 
   await unlink(wavPath).catch(() => {});
 
   // DashScope voice enrollment
   const ttsModel = settings.dashscope?.ttsModel || 'cosyvoice-v3-flash';
-  const prefix = (name || 'voice').replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 9);
+  const prefix = (name || 'voice').replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 10) || 'voice';
   const enrollResp = await fetch('https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization', {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
     body: JSON.stringify({
       model: 'voice-enrollment',
       input: { action: 'create_voice', target_model: ttsModel, prefix, url: publicUrl },

@@ -4,3 +4,4 @@ config.json
 blackboard_output/
 *.log
 .DS_Store
+.app.pid

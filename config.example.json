@@ -1,7 +1,7 @@
 {
   "distillMePath": "/path/to/distill-me",
   "anthropic": {
-    "apiKey": "sk-your-anthropic-key",
+    "apiKey": "sk-your-api-key",
     "baseUrl": "https://api.anthropic.com",
     "model": "claude-sonnet-4-20250514"
   },
@@ -22,5 +22,17 @@
   },
   "subtitle": {
     "fontSize": 28
+  },
+  "knowledge": {
+    "defaultImportance": 0.85,
+    "chunkSize": 8000,
+    "topK": 12
+  },
+  "imageGen": {
+    "apiKey": "sk-your-image-api-key",
+    "baseUrl": "https://api.openai.com/v1",
+    "model": "dall-e-3",
+    "size": "1024*1024",
+    "stylePrefix": "Physics textbook style black-and-white line diagram, clean and clear, suitable for teaching, white background."
   }
 }

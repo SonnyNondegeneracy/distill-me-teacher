@@ -96,6 +96,19 @@ export default function Settings() {
         <label style={{ ...labelStyle, marginTop: 6 }}>Top-K</label>
         <input style={inputStyle} type="number" min="1" max="50" value={settings.knowledge?.topK || 12} onChange={e => update('knowledge.topK', parseInt(e.target.value))} />
       </div>
+
+      {/* Image Generation */}
+      <div style={sectionStyle}>
+        <div style={sectionTitle}>图片生成</div>
+        <label style={labelStyle}>API Key（留空则使用 DashScope Key）</label>
+        <input style={inputStyle} value={settings.imageGen?.apiKey || ''} onChange={e => update('imageGen.apiKey', e.target.value)} placeholder="留空使用 DashScope Key" type="password" />
+        <label style={{ ...labelStyle, marginTop: 6 }}>Base URL</label>
+        <input style={inputStyle} value={settings.imageGen?.baseUrl || ''} onChange={e => update('imageGen.baseUrl', e.target.value)} placeholder="https://dashscope.aliyuncs.com" />
+        <label style={{ ...labelStyle, marginTop: 6 }}>Model</label>
+        <input style={inputStyle} value={settings.imageGen?.model || ''} onChange={e => update('imageGen.model', e.target.value)} placeholder="wanx-v1" />
+        <label style={{ ...labelStyle, marginTop: 6 }}>Size</label>
+        <input style={inputStyle} value={settings.imageGen?.size || ''} onChange={e => update('imageGen.size', e.target.value)} placeholder="1024*1024" />
+      </div>
     </div>
   );
 }

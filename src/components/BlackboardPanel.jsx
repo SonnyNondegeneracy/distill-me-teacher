@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 
-export default function BlackboardPanel({ blackboards = [] }) {
+export default function BlackboardPanel({ board }) {
   const [history, setHistory] = useState([]);
   const [manualLatex, setManualLatex] = useState('');
   const [compiling, setCompiling] = useState(false);
@@ -13,7 +13,7 @@ export default function BlackboardPanel({ blackboards = [] }) {
       .then(r => r.json())
       .then(setHistory)
       .catch(() => {});
-  }, [blackboards.length]);
+  }, [board?.pages?.length]);
 
   const handleCompile = async () => {
     if (!manualLatex.trim()) return;

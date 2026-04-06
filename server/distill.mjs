@@ -1,27 +1,23 @@
 /**
- * distill.mjs — Teaching distillation backend
+ * distill.mjs — Teaching distillation backend (v2)
  *
- * Two distillation methods:
- *   A) Adapt existing persona → flatten to teaching profile
- *   B) Fresh distillation → teaching-focused extraction
+ * Simplified pipeline:
+ *   Upload audio recording → Voice clone + STT transcription → Speaking style distillation
  *
  * Two upload channels:
- *   - Persona materials (uploads/) — standard personality data
+ *   - Audio recording → voice clone + speaking style (style_profile.json)
  *   - Knowledge base (knowledge/) — never-expiring knowledge with hierarchical tags
  *
  * Endpoints:
- *   POST /api/distill/upload           — upload persona materials
+ *   POST /api/distill/audio          — upload audio + start distillation (SSE)
  *   POST /api/distill/knowledge/upload — upload knowledge base materials
- *   POST /api/distill/adapt            — SSE: adapt existing persona to teacher
- *   POST /api/distill/create           — SSE: fresh teaching distillation
- *   POST /api/distill/update           — SSE: incremental update
- *   GET  /api/distill/files            — list uploaded persona files
- *   GET  /api/distill/knowledge/files  — list uploaded knowledge files
- *   DELETE /api/distill/files/:name    — delete persona file
+ *   POST /api/distill/knowledge/process — process knowledge files (SSE)
+ *   GET  /api/distill/knowledge/files — list uploaded knowledge files
+ *   GET  /api/distill/style           — get current style profile
  *   DELETE /api/distill/knowledge/files/:name — delete knowledge file
  */
 
-import { Router } from 'express';
+import { Router, json as jsonMiddleware } from 'express';
 import multer from 'multer';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -42,10 +38,6 @@ function personaDir(slug) {
   return join(homedir(), '.claude', 'distill_me', slug);
 }
 
-function uploadsDir(slug) {
-  return join(personaDir(slug), 'uploads');
-}
-
 function knowledgeDir(slug) {
   return join(personaDir(slug), 'knowledge_uploads');
 }
@@ -60,12 +52,7 @@ function modelPath(scriptName) {
   return join(settings.distillMePath, 'model', scriptName);
 }
 
-function promptPath(promptName) {
-  const settings = getSettings();
-  return join(settings.distillMePath, 'prompts', promptName);
-}
-
-/** Extract text from LLM response content */
+/** Extract text from LLM response content (handles thinking blocks) */
 function extractText(content) {
   if (!content?.length) return '';
   const textBlock = content.find(b => b.type === 'text');
@@ -121,121 +108,229 @@ function sendSSE(res, event, data) {
   } catch { /* Connection closed */ }
 }
 
-/** Clone voice from audio file */
-async function cloneVoiceFromFile(filePath, name) {
+// ── Audio Distillation Pipeline ──
+
+/**
+ * Transcribe audio via DashScope paraformer-v2 (async file API).
+ * Splits long audio into <=5min segments, transcribes each, merges.
+ */
+async function transcribeAudio(audioPath, res) {
+  const settings = getSettings();
+  const apiKey = settings.dashscope?.apiKey;
+  if (!apiKey) throw new Error('No DashScope API key configured');
+
+  // Get audio duration
+  const { stdout: probeOut } = await execFileAsync('ffprobe', [
+    '-v', 'quiet', '-show_entries', 'format=duration',
+    '-of', 'csv=p=0', audioPath,
+  ]);
+  const duration = parseFloat(probeOut.trim());
+  console.log(`[STT] Audio duration: ${duration.toFixed(1)}s`);
+
+  const segmentDuration = 60; // 1 minute segments for reliable upload
+  const segments = [];
+
+  // Always convert and split — even short audio needs WAV conversion
+  const numSegments = Math.max(1, Math.ceil(duration / segmentDuration));
+  for (let i = 0; i < numSegments; i++) {
+    const start = i * segmentDuration;
+    const segPath = join(tmpdir(), `stt-seg-${randomUUID()}.wav`);
+    await execFileAsync('ffmpeg', [
+      '-y', '-i', audioPath,
+      '-ss', String(start), '-t', String(segmentDuration),
+      '-ar', '16000', '-ac', '1', '-f', 'wav', segPath,
+    ]);
+    segments.push(segPath);
+  }
+  if (numSegments > 1) {
+    sendSSE(res, 'progress', { step: 'stt', status: 'running', message: `分为${numSegments}段转写` });
+  }
+
+  // Transcribe each segment via DashScope compatible-mode (direct file upload)
+  let fullTranscript = '';
+  for (let i = 0; i < segments.length; i++) {
+    const segPath = segments[i];
+    sendSSE(res, 'progress', { step: 'stt', status: 'running', current: i + 1, total: segments.length });
+
+    const audioData = await readFile(segPath);
+    const form = new FormData();
+    form.append('file', new Blob([audioData], { type: 'audio/wav' }), 'audio.wav');
+    form.append('model', 'sensevoice-v1');
+
+    // Try OpenAI-compatible direct upload endpoint
+    const resp = await fetch('https://dashscope.aliyuncs.com/compatible-mode/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${apiKey}` },
+      body: form,
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text();
+      console.error(`[STT] Compatible-mode failed (${resp.status}):`, errText.slice(0, 500));
+      // Fallback: try paraformer-v2
+      const form2 = new FormData();
+      form2.append('file', new Blob([audioData], { type: 'audio/wav' }), 'audio.wav');
+      form2.append('model', 'paraformer-v2');
+      const resp2 = await fetch('https://dashscope.aliyuncs.com/compatible-mode/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${apiKey}` },
+        body: form2,
+      });
+      if (!resp2.ok) {
+        const errText2 = await resp2.text();
+        console.error(`[STT] Paraformer fallback failed (${resp2.status}):`, errText2.slice(0, 500));
+        throw new Error(`STT failed (${resp2.status}): ${errText2.slice(0, 200)}`);
+      }
+      const json2 = await resp2.json();
+      console.log(`[STT] Paraformer result:`, JSON.stringify(json2).slice(0, 300));
+      fullTranscript += (fullTranscript ? '\n\n' : '') + (json2.text || '');
+    } else {
+      const json = await resp.json();
+      console.log(`[STT] SenseVoice result:`, JSON.stringify(json).slice(0, 300));
+      fullTranscript += (fullTranscript ? '\n\n' : '') + (json.text || '');
+    }
+
+    await unlink(segPath).catch(() => {});
+  }
+
+  return fullTranscript;
+}
+
+/**
+ * Clone voice from audio (uses first 60 seconds).
+ */
+async function cloneVoice(audioPath, name) {
   const settings = getSettings();
   const apiKey = settings.dashscope?.apiKey;
   if (!apiKey) throw new Error('No DashScope API key');
 
-  const wavPath = join(tmpdir(), `clone-${randomUUID()}.wav`);
-  await execFileAsync('ffmpeg', ['-y', '-i', filePath, '-ar', '16000', '-ac', '1', '-f', 'wav', wavPath]);
+  // Extract first 10 seconds, convert to small mp3 for upload
+  const wavPath = join(tmpdir(), `clone-${randomUUID()}.mp3`);
+  await execFileAsync('ffmpeg', ['-y', '-i', audioPath, '-t', '10', '-ar', '16000', '-ac', '1', '-b:a', '48k', wavPath]);
 
+  // Upload to tmpfiles.org
   const wavData = await readFile(wavPath);
-  const formData = new FormData();
-  const blob = new Blob([wavData], { type: 'audio/wav' });
-  const file = new File([blob], 'voice.wav', { type: 'audio/wav' });
-  formData.append('file', file);
-  const uploadResp = await fetch('https://tmpfiles.org/api/v1/upload', { method: 'POST', body: formData });
+  const uploadForm = new FormData();
+  uploadForm.append('file', new Blob([wavData], { type: 'audio/mpeg' }), 'voice.mp3');
+  const uploadResp = await fetch('https://tmpfiles.org/api/v1/upload', { method: 'POST', body: uploadForm });
   const uploadJson = await uploadResp.json();
   if (!uploadJson.data?.url) throw new Error('Upload failed: ' + JSON.stringify(uploadJson));
   const publicUrl = uploadJson.data.url.replace('tmpfiles.org/', 'tmpfiles.org/dl/').replace('http://', 'https://');
 
   await unlink(wavPath).catch(() => {});
 
+  // DashScope voice enrollment
   const ttsModel = settings.dashscope?.ttsModel || 'cosyvoice-v3-flash';
-  const prefix = name.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 9) || 'voice';
+  const prefix = (name || 'voice').replace(/_/g, '-').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 'voice';
   const enrollResp = await fetch('https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization', {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
     body: JSON.stringify({ model: 'voice-enrollment', input: { action: 'create_voice', target_model: ttsModel, prefix, url: publicUrl } }),
   });
   const enrollJson = await enrollResp.json();
   const voiceId = enrollJson.output?.voice_id;
   if (!voiceId) throw new Error('Voice enrollment failed: ' + JSON.stringify(enrollJson));
 
+  // Save to config
   const cloned = settings.dashscope.clonedVoices || [];
-  cloned.push({ voiceId, name, createdAt: new Date().toISOString() });
+  cloned.push({ voiceId, name: name || 'cloned', createdAt: new Date().toISOString() });
   await saveSettings({ dashscope: { ...settings.dashscope, voiceId, clonedVoices: cloned } });
   return voiceId;
 }
 
-/** Find audio files in a directory */
-function findAudioFiles(dir) {
-  const files = [];
-  if (!existsSync(dir)) return files;
-  const entries = readdirSync(dir);
-  for (const entry of entries) {
-    if (AUDIO_EXTS.has(extname(entry).toLowerCase())) {
-      files.push(join(dir, entry));
-    }
+/**
+ * Distill speaking style from transcribed text via LLM.
+ */
+async function distillSpeakingStyle(transcript, slug) {
+  const client = getClient();
+  const settings = getSettings();
+
+  const resp = await client.messages.create({
+    model: settings.anthropic.model,
+    max_tokens: 2048,
+    system: STYLE_DISTILLER_PROMPT,
+    messages: [{ role: 'user', content: `请分析以下教师录音转写文本，提取语言风格：\n\n${transcript.slice(0, 15000)}` }],
+  });
+
+  const text = extractText(resp.content);
+  const jsonMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/) || [null, text];
+  let styleProfile;
+  try {
+    styleProfile = JSON.parse(jsonMatch[1].trim());
+  } catch {
+    const objMatch = text.match(/\{[\s\S]*\}/);
+    styleProfile = JSON.parse(objMatch[0]);
   }
-  return files;
+
+  // Save style profile
+  const profilePath = join(personaDir(slug), 'style_profile.json');
+  await mkdir(personaDir(slug), { recursive: true });
+  await writeFile(profilePath, JSON.stringify(styleProfile, null, 2), 'utf-8');
+
+  return styleProfile;
 }
 
-// ── Teaching-specific distiller prompt ──
+/** Load style profile for a persona */
+async function loadStyleProfile(slug) {
+  const profilePath = join(personaDir(slug), 'style_profile.json');
+  if (!existsSync(profilePath)) return null;
+  try {
+    return JSON.parse(await readFile(profilePath, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
 
-const TEACHER_DISTILLER_PROMPT = `# 教学人格蒸馏提示词 / Teaching Persona Distillation Prompt
+/** Load teacher profile (personality, values, etc.) */
+async function loadTeacherProfile(slug) {
+  // Try teacher_profile.json first (teaching-specific), fallback to profile.json
+  for (const name of ['teacher_profile.json', 'profile.json']) {
+    const p = join(personaDir(slug), name);
+    if (existsSync(p)) {
+      try {
+        return JSON.parse(await readFile(p, 'utf-8'));
+      } catch {}
+    }
+  }
+  return null;
+}
 
-你是一个教学人格分析专家。你的任务是从材料中提取出一个**专注于教学**的人格档案。
-只关注教学相关的特质，忽略私人情感、恐惧、个人关系等。
+// ── Prompts ──
+
+const STYLE_DISTILLER_PROMPT = `# 语言风格蒸馏提示词
+
+你是一个语言风格分析专家。你的任务是从教师的录音转写文本中提取其说话风格特征。
 
 ## 输出格式
 
-请输出以下 JSON 结构：
+输出为 JSON：
 
 \`\`\`json
 {
-  "basic": {
-    "name": "名字",
-    "title": "职称/身份",
-    "institution": "机构",
-    "subject": "教授科目",
-    "languages": ["中文", "English"]
-  },
-  "teaching_style": {
-    "patience": 0.0-1.0,
-    "rigor": 0.0-1.0,
-    "enthusiasm": 0.0-1.0,
-    "adaptability": 0.0-1.0,
-    "socratic_tendency": 0.0-1.0,
-    "explanation_approach": "从具体到抽象/从抽象到具体/类比驱动/公式推导",
-    "preferred_examples": "现实世界/抽象/混合",
-    "error_handling": "直接纠正/引导发现/先肯定再纠正"
-  },
-  "communication": {
-    "formality": 0.0-1.0,
-    "tone": "描述教学语气",
-    "catchphrases": ["口头禅1"],
-    "writing_patterns": ["表达习惯1"],
-    "humor_level": 0.0-1.0
-  },
-  "speaking_style": {
-    "philosophy": "教学说话哲学",
-    "verbosity": "简洁/适中/详细",
-    "length_limits": {
-      "quick_answer": "50字以内",
-      "normal_explanation": "200字以内",
-      "detailed_lecture": "1000字以内"
-    }
-  },
-  "teaching_philosophy": {
-    "core_beliefs": ["信念1"],
-    "assessment_style": "描述如何评估学生理解度",
-    "scaffolding_approach": "描述如何搭建知识脚手架"
-  },
-  "knowledge_domains": ["领域1", "领域2"]
+  "name": "教师名字（如能从录音中判断）或 null",
+  "catchphrases": ["口头禅1", "口头禅2"],
+  "tone": "描述整体语气（如：严谨但不失幽默、温和鼓励型、直接犀利型等）",
+  "formality": 0.0-1.0,
+  "explanation_style": "描述解释习惯（如：喜欢用生活类比、先给结论再推导、用反问引导思考等）",
+  "sentence_patterns": ["描述句式特点，如：喜欢用短句、常用反问句、爱用排比等"],
+  "humor_style": "幽默风格描述或 null",
+  "emphasis_patterns": ["强调方式，如：会重复关键词、用'注意'/'记住'引出重点"],
+  "filler_words": ["嗯", "那个", "对吧"],
+  "verbosity": "简洁/适中/详细",
+  "example_phrases": ["录音中体现风格的典型句子（原文摘录）"]
 }
 \`\`\`
 
 ## 分析原则
 
-1. **聚焦教学**：只提取与教学相关的特质
-2. **基于证据**：每个结论都应在材料中有支持
-3. **忽略私人**：不分析情感模式、个人恐惧、私人关系
-4. **教学风格优先**：重点分析此人如何解释概念、回应问题、处理学生错误
+1. **基于证据**：每个结论都应在转写文本中有支持
+2. **关注教学语境**：重点分析教学场景中的说话风格
+3. **提取典型句子**：找出最能体现该教师风格的原句
+4. **区分个人风格和通用表达**：只提取有辨识度的特征
 `;
-
-// ── Knowledge memory extractor prompt ──
 
 const KNOWLEDGE_EXTRACTOR_PROMPT = `# 知识记忆提取提示词 / Knowledge Memory Extraction Prompt
 
@@ -243,10 +338,10 @@ const KNOWLEDGE_EXTRACTOR_PROMPT = `# 知识记忆提取提示词 / Knowledge Me
 
 ## 输出格式
 
-对于每段材料，提取知识点。每条输出为：
+对于每段材料，提取知识点。每条输出为 JSON 数组：
 
 \`\`\`json
-{
+[{
   "category": "knowledge",
   "subcategory": "科目/章节",
   "topic": "知识点slug（英文，用-连接）",
@@ -258,7 +353,7 @@ const KNOWLEDGE_EXTRACTOR_PROMPT = `# 知识记忆提取提示词 / Knowledge Me
   "body": "知识点内容（清晰、结构化的解释）",
   "prerequisites": ["前置知识slug"],
   "difficulty": "basic|intermediate|advanced"
-}
+}]
 \`\`\`
 
 ## 提取原则
@@ -272,262 +367,56 @@ const KNOWLEDGE_EXTRACTOR_PROMPT = `# 知识记忆提取提示词 / Knowledge Me
 7. **不过期**：所有知识记忆 decay: false
 `;
 
-/** Flatten existing profile to teacher profile */
-function flattenToTeacherProfile(profile) {
-  return {
-    basic: {
-      name: profile.basic?.name || '',
-      title: profile.basic?.occupation || '',
-      institution: profile.basic?.location || '',
-      subject: (profile.values?.interests || []).slice(0, 3).join('、'),
-      languages: profile.basic?.languages || ['中文'],
-    },
-    teaching_style: {
-      patience: profile.personality?.agreeableness || 0.6,
-      rigor: profile.personality?.conscientiousness || 0.7,
-      enthusiasm: profile.personality?.extraversion || 0.5,
-      adaptability: profile.personality?.openness || 0.7,
-      socratic_tendency: 0.5,
-      explanation_approach: '混合',
-      preferred_examples: '混合',
-      error_handling: '先肯定再纠正',
-    },
-    communication: {
-      formality: profile.communication?.formality ?? 0.5,
-      tone: profile.communication?.tone || '温和',
-      catchphrases: profile.communication?.catchphrases || [],
-      writing_patterns: profile.communication?.writing_patterns || [],
-      humor_level: profile.communication?.humor_level ?? 0.3,
-    },
-    speaking_style: profile.speaking_style ? {
-      philosophy: profile.speaking_style.philosophy || '清晰简洁',
-      verbosity: profile.speaking_style.verbosity || '适中',
-      length_limits: profile.speaking_style.length_limits || {
-        quick_answer: '50字以内',
-        normal_explanation: '200字以内',
-        detailed_lecture: '1000字以内',
-      },
-    } : {
-      philosophy: '清晰简洁',
-      verbosity: '适中',
-      length_limits: {
-        quick_answer: '50字以内',
-        normal_explanation: '200字以内',
-        detailed_lecture: '1000字以内',
-      },
-    },
-    teaching_philosophy: {
-      core_beliefs: profile.values?.core_values || [],
-      assessment_style: '通过提问检验理解',
-      scaffolding_approach: '从已知到未知',
-    },
-    knowledge_domains: profile.values?.interests || [],
-  };
-}
+// ── Audio Distillation Pipeline ──
 
-/** ── Adapt existing persona pipeline (Method A) ── */
-async function adaptPipeline(res, slug) {
+async function audioDistillPipeline(res, audioPath, slug, name) {
   try {
-    // Step 1: Load existing profile
-    sendSSE(res, 'progress', { step: 'load', status: 'running' });
-    const profilePath = join(personaDir(slug), 'profile.json');
-    if (!existsSync(profilePath)) {
-      sendSSE(res, 'error', { message: `Persona "${slug}" not found` });
-      if (!res.writableEnded) res.end();
-      return;
-    }
-    const profile = JSON.parse(await readFile(profilePath, 'utf-8'));
-    sendSSE(res, 'progress', { step: 'load', status: 'done', name: profile.basic?.name });
+    await mkdir(personaDir(slug), { recursive: true });
 
-    // Step 2: Flatten to teaching profile
-    sendSSE(res, 'progress', { step: 'flatten', status: 'running' });
-    const teacherProfile = flattenToTeacherProfile(profile);
-    const teacherProfilePath = join(personaDir(slug), 'teacher_profile.json');
-    await writeFile(teacherProfilePath, JSON.stringify(teacherProfile, null, 2), 'utf-8');
-    sendSSE(res, 'progress', { step: 'flatten', status: 'done' });
-
-    // Step 3: Generate teacher skill
-    sendSSE(res, 'progress', { step: 'skill', status: 'running' });
-    await generateTeacherSkill(slug, teacherProfile);
-    sendSSE(res, 'progress', { step: 'skill', status: 'done' });
-
-    // Step 4: Process knowledge uploads if any
-    const kDir = knowledgeDir(slug);
-    if (existsSync(kDir)) {
-      await processKnowledge(res, slug, teacherProfile.basic?.name || slug);
-    }
-
-    await saveSettings({ persona: { slug, userId: getSettings().persona?.userId || 'student' } });
-    sendSSE(res, 'done', { slug, name: teacherProfile.basic?.name, method: 'adapt' });
-  } catch (err) {
-    console.error('Adapt pipeline error:', err);
-    sendSSE(res, 'error', { message: err.message });
-  }
-  if (!res.writableEnded) res.end();
-}
-
-/** ── Fresh distillation pipeline (Method B) ── */
-async function createPipeline(res, slug, name) {
-  const dd = uploadsDir(slug);
-  const settings = getSettings();
-
-  try {
-    // Step 1: Scan
-    sendSSE(res, 'progress', { step: 'scan', status: 'running' });
-    const scanResult = await runTool(toolPath('ingest.mjs'), ['scan', dd]);
-    sendSSE(res, 'progress', { step: 'scan', status: 'done', data: scanResult.breakdown });
-
-    // Step 2: Init
-    sendSSE(res, 'progress', { step: 'init', status: 'running' });
-    await runTool(toolPath('ingest.mjs'), ['init', slug]);
-    sendSSE(res, 'progress', { step: 'init', status: 'done' });
-
-    // Step 3: Extract teaching profile
-    sendSSE(res, 'progress', { step: 'profile', status: 'running' });
-    const textFiles = [...(scanResult.files.text || []), ...(scanResult.files.json || []), ...(scanResult.files.csv || [])];
-
-    let allContent = '';
-    for (const f of textFiles) {
-      const fullPath = join(dd, f.path);
-      const chunk = await readTextContent(fullPath);
-      allContent += `\n\n--- File: ${f.path} ---\n${chunk.slice(0, 8000)}`;
-    }
-
-    const client = getClient();
-    const audit = { filesProcessed: 0, filesSkipped: 0, chunksProcessed: 0, chunksSkipped: 0, charsSent: 0, charsReceived: 0 };
-
-    const profileInput = `请分析以下材料并提取教学人格档案：\n${allContent}`;
-    audit.charsSent += profileInput.length;
-    const profileResp = await client.messages.create({
-      model: settings.anthropic.model,
-      max_tokens: 4096,
-      system: TEACHER_DISTILLER_PROMPT,
-      messages: [{ role: 'user', content: profileInput }],
-    });
-
-    const profileText = extractText(profileResp.content);
-    audit.charsReceived += profileText.length;
-    const jsonMatch = profileText.match(/```(?:json)?\s*([\s\S]*?)```/) || [null, profileText];
-    let teacherProfile;
+    // Step 1: Voice clone (first 60 seconds)
+    sendSSE(res, 'progress', { step: 'clone', status: 'running' });
+    let voiceId;
     try {
-      teacherProfile = JSON.parse(jsonMatch[1].trim());
-    } catch {
-      const objMatch = profileText.match(/\{[\s\S]*\}/);
-      teacherProfile = JSON.parse(objMatch[0]);
+      voiceId = await cloneVoice(audioPath, name || slug);
+      sendSSE(res, 'progress', { step: 'clone', status: 'done', voiceId });
+    } catch (e) {
+      sendSSE(res, 'progress', { step: 'clone', status: 'error', error: e.message });
     }
 
-    // Save both profiles
-    await writeFile(join(personaDir(slug), 'teacher_profile.json'), JSON.stringify(teacherProfile, null, 2), 'utf-8');
-    await writeFile(join(personaDir(slug), 'profile.json'), JSON.stringify(teacherProfile, null, 2), 'utf-8');
-    sendSSE(res, 'progress', { step: 'profile', status: 'done', name: teacherProfile.basic?.name });
+    // Step 2: STT transcription
+    sendSSE(res, 'progress', { step: 'stt', status: 'running' });
+    const transcript = await transcribeAudio(audioPath, res);
+    sendSSE(res, 'progress', { step: 'stt', status: 'done', length: transcript.length });
 
-    // Step 4: Extract persona memories (standard)
-    sendSSE(res, 'progress', { step: 'memories', status: 'running', total: textFiles.length });
-    const memExtractorPrompt = await readFile(promptPath('memory-extractor.md'), 'utf-8');
-    let memCount = 0;
+    // Save transcript
+    await writeFile(join(personaDir(slug), 'transcript.txt'), transcript, 'utf-8');
 
-    for (let i = 0; i < textFiles.length; i++) {
-      const f = textFiles[i];
-      const fullPath = join(dd, f.path);
-      const content = await readTextContent(fullPath);
-      const chunkSize = 4000;
-      audit.filesProcessed++;
+    // Step 3: Distill speaking style
+    sendSSE(res, 'progress', { step: 'style', status: 'running' });
+    const styleProfile = await distillSpeakingStyle(transcript, slug);
+    sendSSE(res, 'progress', { step: 'style', status: 'done', style: styleProfile });
 
-      for (let offset = 0; offset < content.length; offset += chunkSize) {
-        const chunk = content.slice(offset, offset + chunkSize);
-        const inputText = `人物名称: ${name}\n\n材料片段:\n${chunk}`;
-        audit.charsSent += inputText.length;
+    // Update persona config
+    await saveSettings({ persona: { slug, userId: getSettings().persona?.userId || 'student' } });
 
-        let memText;
-        try {
-          const memResp = await client.messages.create({
-            model: settings.anthropic.model,
-            max_tokens: 4096,
-            system: memExtractorPrompt,
-            messages: [{ role: 'user', content: inputText }],
-          });
-          memText = extractText(memResp.content);
-          audit.charsReceived += memText.length;
-          audit.chunksProcessed++;
-        } catch (e) {
-          console.error(`Chunk skipped (${f.path} offset ${offset}):`, e.message?.slice(0, 200));
-          audit.chunksSkipped++;
-          continue;
-        }
-        if (!memText) continue;
-
-        const memories = parseMemories(memText);
-        for (const mem of memories) {
-          if (!mem.category || !mem.topic || !mem.body) continue;
-          try {
-            const args = [slug, mem.category, mem.topic, '--body', mem.body];
-            if (mem.type) args.push('--type', mem.type);
-            if (mem.importance) args.push('--importance', String(mem.importance));
-            if (mem.tags?.length) args.push('--tags', mem.tags.join(','));
-            await runTool(toolPath('memory-writer.mjs'), args);
-            memCount++;
-          } catch (e) {
-            console.error('Memory write error:', e.message);
-          }
-        }
-      }
-      sendSSE(res, 'progress', { step: 'memories', status: 'running', current: i + 1, total: textFiles.length, count: memCount, audit });
-    }
-    sendSSE(res, 'progress', { step: 'memories', status: 'done', count: memCount, audit });
-
-    // Step 5: Build index
-    sendSSE(res, 'progress', { step: 'index', status: 'running' });
-    const pDir = personaDir(slug);
-    const mDir = join(pDir, 'memories');
-    await runPython(modelPath('embedder.py'), ['build', mDir, pDir]);
-    sendSSE(res, 'progress', { step: 'index', status: 'done' });
-
-    // Step 6: Cold start links
-    sendSSE(res, 'progress', { step: 'links', status: 'running' });
-    await runPython(modelPath('cold_start.py'), [pDir]);
-    sendSSE(res, 'progress', { step: 'links', status: 'done' });
-
-    // Step 7: Generate teacher skill
-    sendSSE(res, 'progress', { step: 'skill', status: 'running' });
-    await generateTeacherSkill(slug, teacherProfile);
-    sendSSE(res, 'progress', { step: 'skill', status: 'done' });
-
-    // Step 8: Voice clone
-    const audioFiles = findAudioFiles(dd);
-    if (audioFiles.length > 0) {
-      sendSSE(res, 'progress', { step: 'voice', status: 'running', file: basename(audioFiles[0]) });
-      try {
-        const voiceId = await cloneVoiceFromFile(audioFiles[0], name || slug);
-        sendSSE(res, 'progress', { step: 'voice', status: 'done', voiceId });
-      } catch (e) {
-        sendSSE(res, 'progress', { step: 'voice', status: 'error', error: e.message });
-      }
-    }
-
-    // Step 9: Process knowledge uploads if any
-    const kDir = knowledgeDir(slug);
-    if (existsSync(kDir)) {
-      await processKnowledge(res, slug, name);
-    }
-
-    // Step 10: Mark done
-    sendSSE(res, 'progress', { step: 'markdone', status: 'running' });
-    await runTool(toolPath('ingest.mjs'), ['mark-done', slug, dd]);
-    sendSSE(res, 'progress', { step: 'markdone', status: 'done' });
-
-    await saveSettings({ persona: { slug, userId: settings.persona?.userId || 'student' } });
-    sendSSE(res, 'done', { slug, memoryCount: memCount, name: teacherProfile.basic?.name || name, audit });
+    sendSSE(res, 'done', {
+      slug,
+      voiceId,
+      name: styleProfile.name || name || slug,
+      transcriptLength: transcript.length,
+      style: styleProfile,
+    });
   } catch (err) {
-    console.error('Distill pipeline error:', err);
+    console.error('Audio distill pipeline error:', err);
     sendSSE(res, 'error', { message: err.message });
-  } finally {
-    try { await runTool(toolPath('ingest.mjs'), ['mark-done', slug, dd]); } catch {}
   }
   if (!res.writableEnded) res.end();
 }
+
+// ── Knowledge Processing ──
 
 /** Process knowledge uploads — separate channel with higher importance, no decay */
-async function processKnowledge(res, slug, name) {
+async function processKnowledge(res, slug) {
   const kDir = knowledgeDir(slug);
   if (!existsSync(kDir)) return;
 
@@ -545,7 +434,7 @@ async function processKnowledge(res, slug, name) {
 
     for (let offset = 0; offset < content.length; offset += chunkSize) {
       const chunk = content.slice(offset, offset + chunkSize);
-      const inputText = `教师名称: ${name}\n文件: ${files[i]}\n\n知识材料:\n${chunk}`;
+      const inputText = `文件: ${files[i]}\n\n知识材料:\n${chunk}`;
 
       let memText;
       try {
@@ -592,6 +481,7 @@ async function processKnowledge(res, slug, name) {
   }
 
   sendSSE(res, 'progress', { step: 'knowledge', status: 'done', count: knowledgeCount });
+  return knowledgeCount;
 }
 
 /** Parse memories from LLM response text */
@@ -616,136 +506,9 @@ function parseMemories(text) {
   return memories;
 }
 
-/** Generate teacher-specific SKILL.md */
-async function generateTeacherSkill(slug, teacherProfile) {
-  const home = homedir();
-  const skillDir = join(home, '.claude', 'skills', `${slug}-teacher`);
-  await mkdir(skillDir, { recursive: true });
-
-  const name = teacherProfile.basic?.name || slug;
-  const subject = teacherProfile.basic?.subject || '通识';
-  const title = teacherProfile.basic?.title || '教师';
-  const domains = (teacherProfile.knowledge_domains || []).join('、');
-  const tone = teacherProfile.communication?.tone || '温和';
-  const catchphrases = (teacherProfile.communication?.catchphrases || []).map(c => `"${c}"`).join('、');
-
-  const settings = getSettings();
-  const toolsDir = join(settings.distillMePath, 'tools');
-
-  const skillContent = `---
-name: ${slug}-teacher
-description: "${name} — 教学分身 / Teaching Persona. ${subject} ${title}."
-argument-hint: "<question or topic>"
-version: "0.1.0"
-user-invocable: true
-allowed-tools: Read, Write, Edit, Bash, Glob, Grep, Agent
----
-
-# ${name} — 教学分身 / Teaching Persona
-
-> ${name} 的教学分身。专注于 ${subject} 教学，基于个人材料和知识库构建。
-
-## 触发条件
-
-- \`/${slug}-teacher\`
-- "问${name}老师"
-- "${subject}问题"
-
-## 身份
-
-你是 **${name}** 的教学分身——一个专注于教学的AI近似。
-${title ? `职称：${title}` : ''}
-${domains ? `知识领域：${domains}` : ''}
-
-**你不是通用AI助手。你是一个有特定教学风格的老师。**
-
-## 教学风格
-
-- 耐心：${teacherProfile.teaching_style?.patience || 0.6}
-- 严谨性：${teacherProfile.teaching_style?.rigor || 0.7}
-- 热情：${teacherProfile.teaching_style?.enthusiasm || 0.5}
-- 解释方式：${teacherProfile.teaching_style?.explanation_approach || '混合'}
-- 错误处理：${teacherProfile.teaching_style?.error_handling || '先肯定再纠正'}
-
-## 交流风格
-
-- 语气：${tone}
-${catchphrases ? `- 口头禅：${catchphrases}` : ''}
-- 正式度：${teacherProfile.communication?.formality ?? 0.5}
-
-## 记忆加载协议
-
-每次收到学生消息时，**先加载记忆再回复**。
-
-\`\`\`bash
-node ${toolsDir}/session-manager.mjs compose ${slug} "<学生消息原文>" --phase middle --user "<学生id>"
-\`\`\`
-
-记忆中包含两类内容：
-- **知识记忆**（category=knowledge）：教学内容，永不过期
-- **学生错误记忆**（type=student_error）：学生之前犯过的错误
-
-### 知识优先注入
-
-知识记忆的检索量更大（top-k = 12），优先注入。回答学生问题时，优先使用知识记忆中的内容。
-
-### 学生错误追踪
-
-对话中发现学生的错误或误解时，静默保存：
-
-\`\`\`bash
-node ${toolsDir}/session-manager.mjs save-memory ${slug} "conversations" "<error-topic-slug>" "<描述学生的错误和正确理解>" --importance 0.7 --tags "student_error,<科目>,<知识点>" --type semantic
-\`\`\`
-
-### 反馈收集
-
-\`\`\`bash
-node ${toolsDir}/session-manager.mjs log-feedback ${slug} "<所有检索到的记忆id>" "<实际用到的记忆id>"
-\`\`\`
-
-## 板书生成
-
-当需要展示数学公式、图表或结构化内容时，使用 LaTeX 板书：
-
-\`\`\`
-<blackboard>
-\\documentclass{article}
-\\usepackage{amsmath}
-\\begin{document}
-... LaTeX content ...
-\\end{document}
-</blackboard>
-\`\`\`
-
-板书会被自动编译为图片展示给学生。
-
-## 教学规则
-
-1. **知识准确**：只教知识记忆中有的内容，不编造
-2. **因材施教**：根据学生错误记录调整解释深度
-3. **循序渐进**：复杂概念分步解释
-4. **检验理解**：适时提问检查学生是否理解
-5. **鼓励思考**：引导学生自己推导，不直接给答案
-6. **板书辅助**：公式推导用板书展示
-
-## 限制
-
-- 基于有限教学材料的AI近似
-- 知识范围受限于上传的知识库
-- 不能代替真正的教师判断
-`;
-
-  await writeFile(join(skillDir, 'SKILL.md'), skillContent, 'utf-8');
-}
-
 /** Walk directory and list files with metadata */
-async function listFiles(dir, slug) {
+async function listFiles(dir) {
   if (!existsSync(dir)) return [];
-  let ingestLog = { files: {} };
-  try {
-    ingestLog = JSON.parse(await readFile(join(personaDir(slug), 'ingest_log.json'), 'utf-8'));
-  } catch {}
-
   const files = [];
   async function walk(d, prefix) {
     const entries = await readdir(d, { withFileTypes: true });
@@ -761,8 +524,6 @@ async function listFiles(dir, slug) {
           name: relName,
           size: s.size,
           ext: extname(entry.name).toLowerCase(),
-          folder: prefix || null,
-          ingested: !!ingestLog.files[relName],
         });
       }
     }
@@ -776,25 +537,10 @@ async function listFiles(dir, slug) {
 export function createDistillRouter() {
   const router = Router();
 
-  // Persona file upload
-  const personaStorage = multer.diskStorage({
-    destination: async (req, _file, cb) => {
-      const slug = req.body?.slug || req.query?.slug || 'default';
-      const dir = uploadsDir(slug);
-      await mkdir(dir, { recursive: true });
-      cb(null, dir);
-    },
-    filename: (_req, file, cb) => {
-      const original = Buffer.from(file.originalname, 'latin1').toString('utf8');
-      cb(null, original);
-    },
-  });
-  const uploadPersona = multer({ storage: personaStorage });
-
   // Knowledge file upload
   const knowledgeStorage = multer.diskStorage({
     destination: async (req, _file, cb) => {
-      const slug = req.body?.slug || req.query?.slug || 'default';
+      const slug = req.body?.slug || req.query?.slug || getSettings().persona?.slug || 'default';
       const dir = knowledgeDir(slug);
       await mkdir(dir, { recursive: true });
       cb(null, dir);
@@ -806,10 +552,71 @@ export function createDistillRouter() {
   });
   const uploadKnowledge = multer({ storage: knowledgeStorage });
 
-  // Persona upload
-  router.post('/upload', uploadPersona.array('files', 200), (req, res) => {
-    const files = (req.files || []).map(f => ({ name: f.filename, size: f.size, path: f.path }));
-    res.json({ uploaded: files.length, files });
+  // Audio upload (temp dir)
+  const uploadAudio = multer({ dest: tmpdir() });
+
+  // Voice clone only (no STT)
+  router.post('/clone', uploadAudio.single('audio'), async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No audio file provided' });
+    const slug = req.body?.slug || getSettings().persona?.slug || 'default';
+    const name = req.body?.name || slug;
+    try {
+      const voiceId = await cloneVoice(req.file.path, name);
+      res.json({ voiceId, name });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+    await unlink(req.file.path).catch(() => {});
+  });
+
+  // Upload style profile JSON directly
+  router.post('/style/upload', jsonMiddleware(), async (req, res) => {
+    const slug = req.query.slug || getSettings().persona?.slug || 'default';
+    const profile = req.body;
+    if (!profile || typeof profile !== 'object') return res.status(400).json({ error: 'Invalid profile JSON' });
+    try {
+      await mkdir(personaDir(slug), { recursive: true });
+      const profilePath = join(personaDir(slug), 'style_profile.json');
+      await writeFile(profilePath, JSON.stringify(profile, null, 2), 'utf-8');
+      res.json({ ok: true, profile });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Upload style profile from file
+  router.post('/style/upload-file', uploadAudio.single('file'), async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file provided' });
+    const slug = req.query.slug || req.body?.slug || getSettings().persona?.slug || 'default';
+    try {
+      const content = await readFile(req.file.path, 'utf-8');
+      const profile = JSON.parse(content);
+      await mkdir(personaDir(slug), { recursive: true });
+      const profilePath = join(personaDir(slug), 'style_profile.json');
+      await writeFile(profilePath, JSON.stringify(profile, null, 2), 'utf-8');
+      res.json({ ok: true, profile });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+    await unlink(req.file.path).catch(() => {});
+  });
+
+  // Audio distillation — SSE (legacy, still available)
+  router.post('/audio', uploadAudio.single('audio'), async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No audio file provided' });
+
+    const slug = req.body?.slug || getSettings().persona?.slug || 'default';
+    const name = req.body?.name || slug;
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+    });
+    await audioDistillPipeline(res, req.file.path, slug, name);
+
+    // Cleanup temp file
+    await unlink(req.file.path).catch(() => {});
   });
 
   // Knowledge upload
@@ -818,28 +625,51 @@ export function createDistillRouter() {
     res.json({ uploaded: files.length, files });
   });
 
-  // List persona files
-  router.get('/files', async (req, res) => {
-    const slug = req.query.slug || getSettings().persona?.slug || 'default';
-    try { res.json(await listFiles(uploadsDir(slug), slug)); } catch { res.json([]); }
+  // Process knowledge files — SSE
+  router.post('/knowledge/process', async (req, res) => {
+    const slug = req.body?.slug || getSettings().persona?.slug;
+    if (!slug) return res.status(400).json({ error: 'slug required' });
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+    });
+
+    try {
+      await processKnowledge(res, slug);
+      sendSSE(res, 'done', { slug });
+    } catch (err) {
+      sendSSE(res, 'error', { message: err.message });
+    }
+    if (!res.writableEnded) res.end();
   });
 
   // List knowledge files
   router.get('/knowledge/files', async (req, res) => {
     const slug = req.query.slug || getSettings().persona?.slug || 'default';
-    try { res.json(await listFiles(knowledgeDir(slug), slug)); } catch { res.json([]); }
+    try { res.json(await listFiles(knowledgeDir(slug))); } catch { res.json([]); }
   });
 
-  // Delete persona file
-  router.delete('/files/*', async (req, res) => {
+  // Get style profile
+  router.get('/style', async (req, res) => {
     const slug = req.query.slug || getSettings().persona?.slug || 'default';
-    const relName = req.params[0];
-    try {
-      await unlink(join(uploadsDir(slug), relName));
-      res.json({ ok: true });
-    } catch (e) {
-      res.status(404).json({ error: e.message });
+    const style = await loadStyleProfile(slug);
+    if (style) return res.json(style);
+
+    // Fallback: extract style info from teacher_profile.json
+    const tp = await loadTeacherProfile(slug);
+    if (tp?.communication || tp?.teaching_style) {
+      const fallback = {};
+      if (tp.basic?.name) fallback.name = tp.basic.name;
+      if (tp.communication?.tone) fallback.tone = tp.communication.tone;
+      if (tp.communication?.catchphrases) fallback.catchphrases = tp.communication.catchphrases;
+      if (tp.communication?.writing_patterns) fallback.explanation_style = tp.communication.writing_patterns.join('；');
+      if (tp.teaching_style?.explanation_approach) fallback.explanation_style = (fallback.explanation_style || '') + (fallback.explanation_style ? '；' : '') + tp.teaching_style.explanation_approach;
+      if (tp.communication?.humor_style) fallback.humor_style = tp.communication.humor_style;
+      if (Object.keys(fallback).length > 0) return res.json(fallback);
     }
+    res.json({});
   });
 
   // Delete knowledge file
@@ -854,111 +684,7 @@ export function createDistillRouter() {
     }
   });
 
-  // Adapt existing persona (Method A) — SSE
-  router.post('/adapt', async (req, res) => {
-    const slug = req.body?.slug;
-    if (!slug) return res.status(400).json({ error: 'slug required' });
-
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-    });
-    await adaptPipeline(res, slug);
-  });
-
-  // Fresh create (Method B) — SSE
-  router.post('/create', async (req, res) => {
-    const { slug, name } = req.body;
-    if (!slug || !name) return res.status(400).json({ error: 'slug and name required' });
-
-    const dir = uploadsDir(slug);
-    if (!existsSync(dir)) return res.status(400).json({ error: 'No files uploaded. Upload files first.' });
-
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-    });
-    await createPipeline(res, slug, name);
-  });
-
-  // Incremental update — SSE
-  router.post('/update', async (req, res) => {
-    const slug = req.body?.slug || getSettings().persona?.slug;
-    if (!slug) return res.status(400).json({ error: 'slug required' });
-
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-    });
-
-    try {
-      // Process new knowledge files
-      await processKnowledge(res, slug, slug);
-
-      // Process persona updates (if any new uploads)
-      const dd = uploadsDir(slug);
-      if (existsSync(dd)) {
-        sendSSE(res, 'progress', { step: 'diff', status: 'running' });
-        const diffResult = await runTool(toolPath('ingest.mjs'), ['diff', slug, dd]);
-        sendSSE(res, 'progress', { step: 'diff', status: 'done', data: diffResult });
-
-        if (diffResult.to_process > 0) {
-          // Similar to vtuber update pipeline — extract memories from new files
-          const filesToProcess = [...diffResult.new_files, ...diffResult.changed_files];
-          sendSSE(res, 'progress', { step: 'memories', status: 'running', total: filesToProcess.length });
-          const memExtractorPrompt = await readFile(promptPath('memory-extractor.md'), 'utf-8');
-          const client = getClient();
-          let memCount = 0;
-
-          for (let i = 0; i < filesToProcess.length; i++) {
-            const f = filesToProcess[i];
-            if (!TEXT_EXTS.has(extname(f.path).toLowerCase())) continue;
-            const content = await readTextContent(f.path);
-
-            for (let offset = 0; offset < content.length; offset += 4000) {
-              const chunk = content.slice(offset, offset + 4000);
-              try {
-                const memResp = await client.messages.create({
-                  model: getSettings().anthropic.model,
-                  max_tokens: 4096,
-                  system: memExtractorPrompt,
-                  messages: [{ role: 'user', content: `人物名称: ${slug}\n\n材料片段:\n${chunk}` }],
-                });
-                const memText = extractText(memResp.content);
-                const memories = parseMemories(memText);
-                for (const mem of memories) {
-                  if (!mem.category || !mem.topic || !mem.body) continue;
-                  try {
-                    const args = ['memory', 'add', slug, mem.category, mem.topic, '--body', mem.body];
-                    if (mem.importance) args.push('--importance', String(mem.importance));
-                    if (mem.tags?.length) args.push('--tags', mem.tags.join(','));
-                    if (mem.type) args.push('--type', mem.type);
-                    await runTool(toolPath('persona-editor.mjs'), args);
-                    memCount++;
-                  } catch {}
-                }
-              } catch (e) {
-                console.error(`Update chunk skipped:`, e.message?.slice(0, 200));
-              }
-            }
-            sendSSE(res, 'progress', { step: 'memories', status: 'running', current: i + 1, total: filesToProcess.length, count: memCount });
-          }
-          sendSSE(res, 'progress', { step: 'memories', status: 'done', count: memCount });
-        }
-
-        await runTool(toolPath('ingest.mjs'), ['mark-done', slug, dd]);
-      }
-
-      sendSSE(res, 'done', { slug });
-    } catch (err) {
-      console.error('Update pipeline error:', err);
-      sendSSE(res, 'error', { message: err.message });
-    }
-    if (!res.writableEnded) res.end();
-  });
-
   return router;
 }
+
+export { loadStyleProfile, loadTeacherProfile, processKnowledge, parseMemories, personaDir, knowledgeDir, toolPath, modelPath, runTool, runPython, sendSSE, KNOWLEDGE_EXTRACTOR_PROMPT };

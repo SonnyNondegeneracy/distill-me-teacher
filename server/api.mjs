@@ -13,6 +13,7 @@ import { getSettings, saveSettings, getSafeSettings } from './config.mjs';
 import { createTTSRouter } from './tts.mjs';
 import { createDistillRouter } from './distill.mjs';
 import { createBlackboardRouter } from './blackboard.mjs';
+import { createPlansRouter } from './plans.mjs';
 
 export function createApiRouter() {
   const router = Router();
@@ -52,6 +53,9 @@ export function createApiRouter() {
 
   // Blackboard endpoints
   router.use('/blackboard', createBlackboardRouter());
+
+  // Teaching plans endpoints
+  router.use('/plans', createPlansRouter());
 
   // Debug: compose memory context
   router.post('/compose', async (req, res) => {
